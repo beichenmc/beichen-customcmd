@@ -1,0 +1,23 @@
+# customcmd — custom chest-menu command (/menu).
+# Listed here so the server advertises it in the `commands` packet.
+commands = ["menu"]
+
+# `/menu` and every icon click: op by default (menus gate on permission entries the
+# operator writes; a menu click runs a console command, so default-true would hand every player a
+# gamemaster action). Icon clicks answer the same node: an icon's per-slot node would be undeclared,
+# and an undeclared node is false for ops under `has_permission`.
+[permissions]
+"mycommand.menu" = "op"
+
+# `server.run-command-as-console` (S15): the one first-party guest that
+# dispatches console lines (`/menu` item commands). Every other plugin is denied.
+[server]
+allow-console-commands = true
+
+# The first `/menu` resolves item names through mc-data's item tables
+# (LazyLock init inside the guest) — give that one-shot load room.
+# No fuel_per_call: a 4e9-instruction grant never fires (call_budget_ms bounds the
+# call long before), and fuel metering would instrument every plugin's code.
+[limits]
+memory_mib = 128
+call_budget_ms = 200
