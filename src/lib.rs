@@ -1,4 +1,5 @@
-//! customcmd — Custom chest-menu plugin (`/menu`) for BeichenMC.
+#![forbid(unsafe_code)]
+//! customcmd — Independent Rust/WASM custom chest-menu plugin (`/menu`) for BeichenMC.
 //!
 //! `/menu` (players only) opens a `rows * 9` chest GUI from a line-based
 //! config persisted in the per-plugin KV under the key `menu`. When the key
@@ -19,24 +20,24 @@
 //! menu, and a `%stayopen%` prefix runs the command and keeps the menu open.
 //! Clicking a menu icon never picks it up.
 //!
-//! GUI menus are owned per plugin: the guest remembers which players have
-//! its menu open (the `gui-click` event carries no owner field) and only
-//! interprets clicks for those.
+//! Uses `beichenmc:gui-context@0.1.0` for collision-free overlapping GUI identity
+//! and dynamically mutes `GuiClick`/`MenuClose` listeners when 0 menus are open.
 
-mod bindings;
+use std::collections::HashSet;
 
-use parking_lot::Mutex;
-
-use bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
-use bindings::beichenmc::plugin::events::{self, Event, EventKind, GuiClickResult, GuiKind};
-use bindings::beichenmc::plugin::types::{ChatTarget, GuiItem, Priority};
-use bindings::beichenmc::plugin::{gui, log, player, server, storage};
-use bindings::Guest;
+use beichen_plugin_bindings::Guest;
+use beichen_plugin_bindings::bindings;
+use beichen_plugin_bindings::bindings::beichenmc::plugin::commands::{CommandSender, SenderKind};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::events::{
+    self, Event, EventKind, GuiClickResult, GuiKind,
+};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::types::{ChatTarget, GuiItem, Priority};
+use beichen_plugin_bindings::bindings::beichenmc::plugin::{
+    gui, inventory, log, player, server, storage,
+};
+use beichen_plugin_bindings::bindings::gui_context;
 use beichen_plugin_fmt::legacy_to_json;
-
-use mc_protocol::item::{DataComponent, DataComponentPatch, ItemStack};
-use mc_protocol::text::Text;
-use mc_protocol::Encode;
+use parking_lot::Mutex;
 
 /// Per-plugin KV key holding the config text.
 const MENU_KEY: &str = "menu";
@@ -55,6 +56,7 @@ item=26;minecraft:barrier;1;&cCerrar;&7Cierra este menú;%close%";
 /// `/menu` and click permission gate (`default: op`): an explicit permission verdict wins, else only ops.
 const MENU_NODE: &str = "mycommand.menu";
 
+#[derive(Clone)]
 struct MenuItem {
     slot: u8,
     item: String,
@@ -70,7 +72,21 @@ struct MenuConfig {
     items: Vec<MenuItem>,
 }
 
-static STATE: Mutex<Option<MenuConfig>> = Mutex::new(None);
+struct Runtime {
+    config: MenuConfig,
+    /// Opaque `gui-context` instance IDs owned by this plugin.
+    open_instances: HashSet<u64>,
+}
+
+impl Runtime {
+    fn sync_listener_gates(&self) {
+        let active = !self.open_instances.is_empty();
+        events::set_listening(EventKind::GuiClick, active);
+        events::set_listening(EventKind::MenuClose, active);
+    }
+}
+
+static STATE: Mutex<Option<Runtime>> = Mutex::new(None);
 
 /// Parse the line-based config; `None` when it contains no usable item
 /// (caller falls back to the default menu).
@@ -94,13 +110,13 @@ fn parse_menu(text: &str) -> Option<MenuConfig> {
                 parts.next(),
                 parts.next(),
             ) else {
-                continue; // malformed item line: skip it
+                continue;
             };
             let Ok(slot) = slot.trim().parse::<u8>() else {
                 continue;
             };
             if slot >= 54 {
-                continue; // GUI grid is at most 6*9 slots
+                continue;
             }
             let count = count.trim().parse::<u8>().unwrap_or(1).clamp(1, 64);
             items.push(MenuItem {
@@ -112,7 +128,6 @@ fn parse_menu(text: &str) -> Option<MenuConfig> {
                 command: command.trim().to_string(),
             });
         }
-        // Unknown directives are ignored.
     }
     if items.is_empty() {
         return None;
@@ -124,8 +139,6 @@ fn parse_menu(text: &str) -> Option<MenuConfig> {
     })
 }
 
-/// `DEFAULT_MENU` parsed; the literal fallback keeps a parse bug from ever
-/// trapping (it mirrors `DEFAULT_MENU`'s title/rows).
 fn default_config() -> MenuConfig {
     parse_menu(DEFAULT_MENU).unwrap_or_else(|| MenuConfig {
         title: "&cBeichen &7Menú".to_string(),
@@ -134,13 +147,6 @@ fn default_config() -> MenuConfig {
     })
 }
 
-fn with_config<R>(f: impl FnOnce(&MenuConfig) -> R) -> R {
-    let mut guard = STATE.lock();
-    f(guard.get_or_insert_with(default_config))
-}
-
-/// Chat sink for a command sender — console goes to the command reply
-/// capture, players get their chat as usual.
 fn chat_target(sender: &CommandSender) -> ChatTarget {
     match sender.kind {
         SenderKind::Console => ChatTarget::Console,
@@ -157,47 +163,25 @@ fn reply(sender: &CommandSender, legacy: &str) {
     server::send_chat(&chat_target(sender), &legacy_to_json(legacy));
 }
 
-/// JSON text component (the same conversion the host runs).
-fn json_text(json: &str) -> Text {
-    match serde_json::from_str::<serde_json::Value>(json) {
-        Ok(v) => Text::from_nbt(&mc_nbt::json_to_nbt(&v))
-            .unwrap_or_else(|_| Text::literal(json)),
-        Err(_) => Text::literal(json),
-    }
-}
-
-/// One config item → one encoded `item-stack` (`custom_name`/`lore` in the
-/// patch; an empty name/lore keeps the vanilla presentation).
+/// Build an encoded `item-stack` through the host `inventory` API (zero guest `mc-data` allocation).
 fn encode_stack(item: &MenuItem) -> Vec<u8> {
-    let name = if item.item.contains(':') {
+    let item_id = if item.item.contains(':') {
         item.item.clone()
     } else {
         format!("minecraft:{}", item.item)
     };
-    let Some(entry) = mc_data::item::Item::from_name(&name) else {
+    let Some(mut stack) = inventory::make_item(&item_id, i32::from(item.count)) else {
         return Vec::new();
     };
-    let mut patch = DataComponentPatch::default();
     if !item.name.is_empty() {
-        patch.custom_name(json_text(&legacy_to_json(&item.name)));
+        stack = inventory::set_item_name(&stack, &legacy_to_json(&item.name));
     }
     if !item.lore.is_empty() {
-        patch.set_named(
-            "lore",
-            DataComponent::Lore(vec![json_text(&legacy_to_json(&item.lore))]),
-        );
+        stack = inventory::set_item_lore(&stack, &[legacy_to_json(&item.lore)]);
     }
-    let stack = ItemStack {
-        item: entry,
-        count: i32::from(item.count),
-        patch,
-    };
-    let mut out = Vec::new();
-    stack.encode(&mut out);
-    out
+    stack
 }
 
-/// One config item → one `gui-item`.
 fn gui_item(item: &MenuItem) -> GuiItem {
     GuiItem {
         slot: i32::from(item.slot),
@@ -210,6 +194,7 @@ struct CustomCmd;
 impl Guest for CustomCmd {
     fn on_enable() {
         events::register(EventKind::GuiClick, Priority::Normal, false);
+        events::register(EventKind::MenuClose, Priority::Monitor, false);
         let stored = storage::get(MENU_KEY).and_then(|bytes| String::from_utf8(bytes).ok());
         let from_storage = stored.as_deref().and_then(parse_menu);
         let source = if from_storage.is_some() {
@@ -219,60 +204,89 @@ impl Guest for CustomCmd {
         };
         let config = from_storage.unwrap_or_else(default_config);
         let (rows, items) = (config.rows, config.items.len());
-        *STATE.lock() = Some(config);
+        let rt = Runtime {
+            config,
+            open_instances: HashSet::new(),
+        };
+        rt.sync_listener_gates();
+        *STATE.lock() = Some(rt);
         log::log(
             log::Level::Info,
             &format!("customcmd loaded: {items} menu items, {rows} rows ({source})"),
         );
     }
 
-    fn on_disable() {}
+    fn on_disable() {
+        *STATE.lock() = None;
+    }
 
     fn on_event(_handler: u32, event: Event) -> Event {
-        let Event::GuiClick(mut click) = event else { return event };
-        if !matches!(click.kind, GuiKind::Simple) {
-            return Event::GuiClick(click);
-        }
-        let command = with_config(|config| {
-            config
-                .items
-                .iter()
-                .find(|item| i32::from(item.slot) == click.slot)
-                .map(|item| item.command.clone())
-        });
-        let Some(command) = command else {
-            // An empty/dead slot of this menu still moves nothing: the menu is
-            // display-only, so every click inside it is cancelled (a neutral
-            // answer here would let the click engine pick the icon stacks up).
-            click.result = GuiClickResult::Cancel;
-            return Event::GuiClick(click);
-        };
-        if !command.is_empty() {
-            if command == "%close%" {
-                gui::close(&click.player);
-            } else if !player::has_permission(&click.player, MENU_NODE) {
-                // A console command behind a click is a gamemaster-level action, so a click answers the same
-                // op-default `mycommand.menu` node that opens the menu; a refused click only closes the menu.
-                gui::close(&click.player);
-            } else {
-                let (stay_open, cmd) = match command.strip_prefix("%stayopen%") {
-                    Some(rest) => (true, rest.trim()),
-                    None => (false, command.as_str()),
-                };
-                // `%player%` is the clicker's profile name (name-or-uuid
-                // lookup — the event carries the `player-id`).
-                let name = server::get_player_info(&click.player)
-                    .map(|info| info.name)
-                    .unwrap_or_else(|| click.player.clone());
-                server::run_command_as_console(&cmd.replace("%player%", &name));
-                if !stay_open {
-                    gui::close(&click.player);
+        match event {
+            Event::GuiClick(mut click) => {
+                if !matches!(click.kind, GuiKind::Simple) {
+                    return Event::GuiClick(click);
                 }
+                let Some(inst) = gui_context::event_instance() else {
+                    return Event::GuiClick(click);
+                };
+                let (owned, command) = {
+                    let guard = STATE.lock();
+                    let Some(rt) = guard.as_ref() else {
+                        return Event::GuiClick(click);
+                    };
+                    if !rt.open_instances.contains(&inst) {
+                        return Event::GuiClick(click);
+                    }
+                    let cmd = rt
+                        .config
+                        .items
+                        .iter()
+                        .find(|item| i32::from(item.slot) == click.slot)
+                        .map(|item| item.command.clone());
+                    (true, cmd)
+                };
+                if !owned {
+                    return Event::GuiClick(click);
+                }
+                let Some(command) = command else {
+                    click.result = GuiClickResult::Cancel;
+                    return Event::GuiClick(click);
+                };
+                if !command.is_empty() {
+                    if command == "%close%" {
+                        gui::close(&click.player);
+                    } else if !player::has_permission(&click.player, MENU_NODE) {
+                        gui::close(&click.player);
+                    } else {
+                        let (stay_open, cmd) = match command.strip_prefix("%stayopen%") {
+                            Some(rest) => (true, rest.trim()),
+                            None => (false, command.as_str()),
+                        };
+                        let name = server::get_player_info(&click.player)
+                            .map(|info| info.name)
+                            .unwrap_or_else(|| click.player.clone());
+                        server::run_command_as_console(&cmd.replace("%player%", &name));
+                        if !stay_open {
+                            gui::close(&click.player);
+                        }
+                    }
+                }
+                click.result = GuiClickResult::Cancel;
+                Event::GuiClick(click)
             }
+            Event::MenuClose(ev) => {
+                if let Some(inst) = gui_context::event_instance() {
+                    let mut guard = STATE.lock();
+                    if let Some(rt) = guard.as_mut() {
+                        if rt.open_instances.remove(&inst) {
+                            rt.sync_listener_gates();
+                        }
+                    }
+                }
+                Event::MenuClose(ev)
+            }
+            other => other,
         }
-        // The icon must never be picked up.
-        click.result = GuiClickResult::Cancel;
-        Event::GuiClick(click)
     }
 
     fn on_command(sender: CommandSender, name: String, _args: Vec<String>) -> bool {
@@ -295,14 +309,26 @@ impl Guest for CustomCmd {
             reply(&sender, "&cJugador no encontrado.");
             return true;
         }
-        let (title, rows, items) = with_config(|config| {
+        let (title, rows, items_spec) = {
+            let guard = STATE.lock();
+            let Some(rt) = guard.as_ref() else {
+                return true;
+            };
             (
-                config.title.clone(),
-                config.rows,
-                config.items.iter().map(gui_item).collect::<Vec<_>>(),
+                rt.config.title.clone(),
+                rt.config.rows,
+                rt.config.items.clone(),
             )
-        });
+        };
+        let items: Vec<GuiItem> = items_spec.iter().map(gui_item).collect();
         gui::open(&pid, &legacy_to_json(&title), i32::from(rows), &items);
+        if let Some(inst) = gui_context::current_instance(&pid) {
+            let mut guard = STATE.lock();
+            if let Some(rt) = guard.as_mut() {
+                rt.open_instances.insert(inst);
+                rt.sync_listener_gates();
+            }
+        }
         true
     }
 
@@ -314,3 +340,17 @@ impl Guest for CustomCmd {
 }
 
 bindings::export!(CustomCmd with_types_in bindings);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_menu_parses_cleanly() {
+        let cfg = parse_menu(DEFAULT_MENU).expect("default menu parses");
+        assert_eq!(cfg.rows, 3);
+        assert_eq!(cfg.items.len(), 4);
+        assert_eq!(cfg.items[0].slot, 11);
+        assert_eq!(cfg.items[0].command, "%close%");
+    }
+}
