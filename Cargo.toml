@@ -3,7 +3,7 @@
 [package]
 name = "customcmd"
 description = "Independent Rust/WASM custom command and chest-menu plugin for BeichenMC (/menu from line-based KV config)."
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 publish = false

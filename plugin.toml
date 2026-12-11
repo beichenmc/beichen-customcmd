@@ -7,6 +7,7 @@ commands = ["menu"]
 # gamemaster action).
 [permissions]
 "mycommand.menu" = "op"
+"mycommand.menu.reload" = "op"
 
 # `server.run-command-as-console` (S15): allows `/menu` item commands to run as console.
 [server]
