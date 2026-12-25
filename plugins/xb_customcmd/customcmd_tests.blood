@@ -1,0 +1,399 @@
+/// Unit, zero-alloc, and deterministic fuzz tests for `xb_customcmd`.
+namespace xb_customcmd
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    players_online: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, players_online)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_click(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    players_online: u64,
+    actor_id: u64,
+    actor_name: str,
+    menu_id: str,
+    slot: i64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, tick, players_online)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = slot
+    handle_event(mut ctx)
+}
+
+test "abi_version and sentinel handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "load seeds default menu icons and /menu opens chest menu" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert slot_count(ctx) == 3u64
+    assert alias_count(ctx) == 0u64
+    assert ctx.actions.is_empty()
+
+    let ret = dispatch_cmd(mut ctx, 1u64, 3u64, 10u64, "Alice", 0u8, "world", "/menu")
+    assert ret == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert is_menu_open(ctx, 10u64)
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[0] is .OpenChestMenu { target, menu_id, title, rows }
+        && target == 10u64 && menu_id == MENU_ID && title == DEFAULT_MENU_TITLE && rows == 3u8
+    assert ctx.actions[1] is .SetMenuSlot { slot, item_name, .. }
+        && slot == 11u8 && item_name == "minecraft:book"
+    assert ctx.actions[2] is .SetMenuSlot { slot, item_name, .. }
+        && slot == 13u8 && item_name == "minecraft:compass"
+    assert ctx.actions[3] is .SetMenuSlot { slot, item_name, .. }
+        && slot == 15u8 && item_name == "minecraft:barrier"
+
+    // Console (actor_id=0, empty name) cannot open /menu
+    assert dispatch_cmd(mut ctx, 2u64, 3u64, 0u64, "", 4u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("Only players")
+    assert ctx.actions.is_empty()
+}
+
+test "does not claim /cc or unrelated commands" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 1u64, "Alice", 2u8, "world", "/cc red") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command && !ctx.cancel_event
+    assert ctx.actions.is_empty()
+
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 1u64, "Alice", 0u8, "world", "/help") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command && !ctx.cancel_event
+}
+
+test "customcmd CRUD protects core commands and enforces op level" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op rejected for /customcmd and /ccmd
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 1u64, "Bob", 0u8, "world", "/customcmd list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 1u64, "Bob", 1u8, "world", "/ccmd add hi text hello") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert alias_count(ctx) == 0u64
+
+    // Protected commands cannot be overridden
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 2u64, "Admin", 2u8, "world", "/customcmd add stop text nope") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("protected")
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add op text nope") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("protected")
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add xreload text nope") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add xload text nope") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add xunload text nope") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add customcmd text nope") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add ccmd text nope") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, 2u64, "Admin", 2u8, "world", "/ccmd add cc text nope") == xb_api.HOT_RET_CANCEL
+    assert alias_count(ctx) == 0u64
+
+    // Register, inspect, list, update cooldown & perm, remove
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, 2u64, "Admin", 2u8, "world", "/customcmd add welcome text Hi {player} in {world} ({online}) {arg1} | {args}") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.actions[0] is .SavePluginData { key, .. } && key == "cmd:welcome"
+    assert alias_count(ctx) == 1u64
+
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, 2u64, "Admin", 2u8, "world", "/ccmd cooldown welcome 100") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SavePluginData { key, .. } && key == "cmd:welcome"
+
+    assert dispatch_cmd(mut ctx, 13u64, 2u64, 2u64, "Admin", 2u8, "world", "/ccmd perm welcome op") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SavePluginData { key, .. } && key == "cmd:welcome"
+
+    assert dispatch_cmd(mut ctx, 14u64, 2u64, 2u64, "Admin", 2u8, "world", "/ccmd info welcome") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("kind=text")
+    assert ctx.reply_text.contains("perm=op")
+    assert ctx.reply_text.contains("cooldown=100")
+    assert ctx.reply_text.contains("{player}")
+
+    assert dispatch_cmd(mut ctx, 15u64, 2u64, 2u64, "Admin", 2u8, "world", "/ccmd list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("/welcome")
+    assert ctx.reply_text.contains("#11=minecraft:book")
+
+    assert dispatch_cmd(mut ctx, 16u64, 2u64, 2u64, "Admin", 2u8, "world", "/customcmd remove welcome") == xb_api.HOT_RET_CANCEL
+    assert alias_count(ctx) == 0u64
+    assert ctx.actions[0] is .DeletePluginData { key, .. } && key == "cmd:welcome"
+    assert ctx.get_persisted_data("cmd:welcome").is_none()
+
+    // Removing again reports not found
+    assert dispatch_cmd(mut ctx, 17u64, 2u64, 2u64, "Admin", 2u8, "world", "/customcmd remove welcome") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("not found")
+    assert ctx.actions.is_empty()
+}
+
+test "dynamic aliases expand placeholders enforce cooldown perm and block unsafe console" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Add text, console, menu, and unsafe console aliases
+    assert dispatch_cmd(mut ctx, 1u64, 4u64, 1u64, "Admin", 2u8, "world", "/ccmd add info_cmd text Hello {player} arg1={arg1} args={args} world={world} online={online}") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 4u64, 1u64, "Admin", 2u8, "world", "/ccmd cooldown info_cmd 40") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 4u64, 1u64, "Admin", 2u8, "world", "/ccmd add shout console say {player} says {args}") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 4u64, 1u64, "Admin", 2u8, "world", "/ccmd add openmenu menu") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 4u64, 1u64, "Admin", 2u8, "world", "/ccmd add sneaky console {arg1} {player}") == xb_api.HOT_RET_CANCEL
+
+    // Text alias expands placeholders and applies per-player cooldown
+    assert dispatch_cmd(mut ctx, 100u64, 4u64, 10u64, "Alice", 0u8, "nether", "/info_cmd alpha beta") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text == "Hello Alice arg1=alpha args=alpha beta world=nether online=4"
+    assert ctx.actions[0] is .SendMessage { target, text } && target == 10u64 && text.contains("Alice")
+
+    // Alice blocked before tick 140
+    assert dispatch_cmd(mut ctx, 120u64, 4u64, 10u64, "Alice", 0u8, "nether", "/info_cmd x") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("cooldown")
+    assert ctx.reply_text.contains("20")
+    assert ctx.actions.is_empty()
+
+    // Bob is unaffected by Alice's cooldown
+    assert dispatch_cmd(mut ctx, 121u64, 4u64, 11u64, "Bob", 0u8, "world", "/info_cmd one") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Hello Bob")
+
+    // Alice allowed again at tick 140
+    assert dispatch_cmd(mut ctx, 140u64, 4u64, 10u64, "Alice", 0u8, "nether", "/info_cmd again") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Hello Alice")
+
+    // Permission gate (op) blocks non-op, allows op
+    assert dispatch_cmd(mut ctx, 141u64, 4u64, 1u64, "Admin", 2u8, "world", "/ccmd perm shout op") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 142u64, 4u64, 10u64, "Alice", 0u8, "world", "/shout hi all") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert ctx.actions.is_empty()
+
+    assert dispatch_cmd(mut ctx, 143u64, 4u64, 1u64, "Admin", 2u8, "world", "/shout hi all") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say Admin says hi all"
+
+    // Unsafe console command blocked after placeholder expansion
+    assert dispatch_cmd(mut ctx, 144u64, 4u64, 10u64, "Alice", 0u8, "world", "/sneaky /op") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Blocked unsafe console command")
+    assert ctx.actions.is_empty()
+
+    assert dispatch_cmd(mut ctx, 145u64, 4u64, 10u64, "Alice", 0u8, "world", "/sneaky minecraft:stop") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Blocked unsafe console command")
+    assert ctx.actions.is_empty()
+
+    // Newline injection blocked (via {args} placeholder)
+    assert dispatch_cmd(mut ctx, 146u64, 4u64, 1u64, "Admin", 2u8, "world", "/shout hi\nop Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Blocked unsafe console command")
+    assert ctx.actions.is_empty()
+
+    // Menu alias opens chest menu
+    assert dispatch_cmd(mut ctx, 147u64, 4u64, 10u64, "Alice", 0u8, "world", "/openmenu") == xb_api.HOT_RET_CANCEL
+    assert is_menu_open(ctx, 10u64)
+    assert ctx.actions[0] is .OpenChestMenu { menu_id, .. } && menu_id == MENU_ID
+}
+
+test "menu setslot click actions stayopen close and quit cleanup" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Configure custom slot with quoted display name and [stayopen]
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, 1u64, "Admin", 2u8, "world", "/ccmd setslot 20 diamond \"Stay Button\" [stayopen] [message] Hello {player}!") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SavePluginData { key, .. } && key == "slot:20"
+
+    // Configure slot beyond row 3 -> menu expands rows dynamically to 4
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, 1u64, "Admin", 2u8, "world", "/ccmd setslot 30 emerald Warp [console] say {player} warped") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .OpenChestMenu { rows, .. } && rows == 4u8
+
+    // Click another plugin's menu -> ignored
+    assert dispatch_click(mut ctx, 4u64, 2u64, 10u64, "Alice", "other:menu", 11i64) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+    assert is_menu_open(ctx, 10u64)
+
+    // Click slot 20 ([stayopen] [message]) keeps menu open
+    assert dispatch_click(mut ctx, 5u64, 2u64, 10u64, "Alice", MENU_ID, 20i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert is_menu_open(ctx, 10u64)
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendMessage { target, text } && target == 10u64 && text == "Hello Alice!"
+
+    // Click default slot 13 ([console] say {player} clicked menu) runs command and closes menu
+    assert dispatch_click(mut ctx, 6u64, 2u64, 10u64, "Alice", MENU_ID, 13i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert !is_menu_open(ctx, 10u64)
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "say Alice clicked menu"
+    assert ctx.actions[1] is .CloseMenu { target } && target == 10u64
+
+    // Reopen and click default slot 11 ([message] Server rules)
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 8u64, 2u64, 10u64, "Alice", MENU_ID, 11i64) == xb_api.HOT_RET_CANCEL
+    assert !is_menu_open(ctx, 10u64)
+    assert ctx.actions[0] is .SendMessage { text, .. } && text == "Server rules"
+    assert ctx.actions[1] is .CloseMenu { .. }
+
+    // Reopen and click default slot 15 ([close])
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 10u64, 2u64, 10u64, "Alice", MENU_ID, 15i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert !is_menu_open(ctx, 10u64)
+    assert ctx.actions[0] is .CloseMenu { target } && target == 10u64
+
+    // Unsafe console command in menu slot is blocked and closes menu
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, 1u64, "Admin", 2u8, "world", "/ccmd setslot 22 tnt Bad [console] op {player}") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 13u64, 2u64, 10u64, "Alice", MENU_ID, 22i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.reply_text.contains("Blocked unsafe console command")
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .CloseMenu { target } && target == 10u64
+
+    // Clicking an empty slot inside our menu still cancels the click
+    assert dispatch_cmd(mut ctx, 14u64, 2u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 15u64, 2u64, 10u64, "Alice", MENU_ID, 0i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert is_menu_open(ctx, 10u64)
+    assert ctx.actions.is_empty()
+
+    // Test container close cleanup
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 16u64, 2u64)
+    ctx.actor_id = 10u64
+    ctx.menu_id = xb_api.own_str(MENU_ID)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_menu_open(ctx, 10u64)
+
+    // Reopen and test player quit cleanup
+    assert dispatch_cmd(mut ctx, 17u64, 2u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    assert is_menu_open(ctx, 10u64)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 18u64, 1u64)
+    ctx.actor_id = 10u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_menu_open(ctx, 10u64)
+}
+
+test "persistence across restart and live state preservation across HOT_EVENT_RELOAD" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 1u64, "Admin", 2u8, "world", "/ccmd add rules text Rule 1 | Be kind") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 1u64, "Admin", 2u8, "world", "/ccmd setslot 4 star \"Title | Star\" [message] Star | Info") == xb_api.HOT_RET_CANCEL
+    let saved_cmd = ctx.get_persisted_data("cmd:rules") ?? ""
+    let saved_slot = ctx.get_persisted_data("slot:4") ?? ""
+    assert !saved_cmd.is_empty()
+    assert !saved_slot.is_empty()
+
+    // Live reload preserves everything including open menu
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 10u64, "Alice", 0u8, "world", "/menu") == xb_api.HOT_RET_CANCEL
+    ctx.reload_count += 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 4u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert alias_count(ctx) == 1u64
+    assert is_menu_open(ctx, 10u64)
+    assert get_slot(ctx, 4u8) is .Some(s) && s.display_name == "Title | Star" && s.action == "[message] Star | Info"
+
+    // Simulated fresh restart restores strictly from persisted_data
+    let ctx2 = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx2.persisted_data.insert(xb_api.own_str("cmd:rules"), xb_api.own_str(saved_cmd))
+    ctx2.persisted_data.insert(xb_api.own_str("slot:4"), xb_api.own_str(saved_slot))
+    ctx2.persisted_data.insert(xb_api.own_str("menu:title"), xb_api.own_str("Custom Hub"))
+    ctx2.persisted_data.insert(xb_api.own_str("menu:rows"), xb_api.own_str("2"))
+    ctx2.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx2) == xb_api.HOT_RET_ALLOW
+    assert alias_count(ctx2) == 1u64
+    assert slot_count(ctx2) == 1u64
+    assert menu_title(ctx2) == "Custom Hub"
+    assert menu_rows(ctx2) == 2u8
+    assert get_alias(ctx2, "rules") is .Some(r) && r.payload == "Rule 1 | Be kind"
+    assert get_slot(ctx2, 4u8) is .Some(s2) && s2.display_name == "Title | Star" && s2.action == "[message] Star | Info"
+
+    // /customcmd reload rebuilds from updated persisted_data
+    ctx2.persisted_data.insert(
+        xb_api.own_str("cmd:ping"),
+        xb_api.own_str("text|all|0|pong"),
+    )
+    assert dispatch_cmd(mut ctx2, 10u64, 1u64, 1u64, "Admin", 2u8, "world", "/customcmd reload") == xb_api.HOT_RET_CANCEL
+    assert ctx2.reply_text.contains("aliases=2")
+    assert dispatch_cmd(mut ctx2, 11u64, 1u64, 2u64, "Bob", 0u8, "world", "/ping") == xb_api.HOT_RET_CANCEL
+    assert ctx2.reply_text == "pong"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_tick(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "irrelevant tick event allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 0u64)
+    assert run_idle_tick(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn run_customcmd_fuzz_ops(ops: [u8]) -> (u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_customcmd")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for i in 0u64..ops.len() {
+        let step = i + 1u64
+        let b = ops[i].to_u64()
+        let op = b % 8u64
+        let actor_id = (b % 3u64) + 1u64
+        let alias = if (b / 8u64) % 2u64 == 0u64 { "alpha" } else { "beta" }
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step * 5u64, 2u64, 1u64, "Admin", 2u8, "world", "/ccmd add $alias text Hi {player} {arg1}")
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step * 5u64, 2u64, 1u64, "Admin", 2u8, "world", "/ccmd cooldown $alias 10")
+        } else if op == 2u64 {
+            let _ = dispatch_cmd(mut ctx, step * 5u64, 2u64, actor_id, "Player", 0u8, "world", "/$alias test")
+        } else if op == 3u64 {
+            let _ = dispatch_cmd(mut ctx, step * 5u64, 2u64, actor_id, "Player", 0u8, "world", "/menu")
+        } else if op == 4u64 {
+            let slot = ((b / 16u64) % 18u64).to_i64()
+            let _ = dispatch_click(mut ctx, step * 5u64, 2u64, actor_id, "Player", MENU_ID, slot)
+        } else if op == 5u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, step * 5u64, 2u64)
+            ctx.actor_id = actor_id
+            ctx.menu_id = xb_api.own_str(MENU_ID)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert !is_menu_open(ctx, actor_id)
+        } else if op == 6u64 {
+            let _ = dispatch_cmd(mut ctx, step * 5u64, 2u64, 1u64, "Admin", 2u8, "world", "/ccmd remove $alias")
+        } else {
+            let before_aliases = alias_count(ctx)
+            let before_slots = slot_count(ctx)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step * 5u64, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert alias_count(ctx) == before_aliases
+            assert slot_count(ctx) == before_slots
+        }
+        // Invariant: protected aliases are never registered
+        assert get_alias(ctx, "stop").is_none()
+        assert get_alias(ctx, "op").is_none()
+        assert get_alias(ctx, "cc").is_none()
+    }
+
+    (alias_count(ctx), slot_count(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_customcmd command menu cooldown and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_customcmd_fuzz_ops(ops.view_of())
+    let r2 = run_customcmd_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

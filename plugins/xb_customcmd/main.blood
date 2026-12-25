@@ -1,0 +1,440 @@
+/// Tier-B hot-reloadable custom command alias & chest icon menu plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Handles `/menu`, `/customcmd` (`/ccmd`), dynamic registered command aliases,
+/// and chest-menu click/close events. Does not claim `/cc`.
+/// All strings persisted into `HotPluginContext` or returned via `reply_text`
+/// are heap-copied via `xb_api.own_str(...)` for `.rodata` safety across reloads.
+namespace xb_customcmd
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn set_handled_reply(mut ctx: xb_api.HotPluginContext, msg: str) {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+}
+
+priv fn handle_menu_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_id == 0u64 && ctx.actor_name.is_empty() {
+        set_handled_reply(mut ctx, "[customcmd] Only players can open the menu.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    open_menu_for_actor(mut ctx)
+    set_handled_reply(mut ctx, "[customcmd] Opened menu.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_add(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let .Some((raw_alias, after_alias)) = take_token_and_rest(rest) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd add <alias> <text|console|menu> <payload...>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some((raw_kind, payload_raw)) = take_token_and_rest(after_alias) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd add <alias> <text|console|menu> <payload...>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let alias = normalize_alias(raw_alias)
+    if !is_valid_alias(alias) {
+        set_handled_reply(mut ctx, "[customcmd] Invalid alias (use 1-32 chars: a-z, 0-9, _, -).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if is_protected_alias(alias) {
+        set_handled_reply(mut ctx, "[customcmd] Cannot override protected command /$alias.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let kind = to_ascii_lower(raw_kind)
+    if !is_valid_kind(kind) {
+        set_handled_reply(mut ctx, "[customcmd] Invalid kind '$kind' (expected text, console, or menu).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let payload = payload_raw.trim()
+    if (kind == KIND_TEXT || kind == KIND_CONSOLE) && payload.is_empty() {
+        set_handled_reply(mut ctx, "[customcmd] Payload is required for kind '$kind'.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    // Preserve existing perm and cooldown when updating an existing alias.
+    let (perm, cooldown) = match get_alias(ctx, alias) {
+        .Some(prev) => (xb_api.own_str(prev.perm), prev.cooldown),
+        .None => (xb_api.own_str(PERM_ALL), 0u64),
+    }
+    save_alias(mut ctx, CustomCommand {
+        alias: xb_api.own_str(alias),
+        kind: xb_api.own_str(kind),
+        perm,
+        cooldown,
+        payload: xb_api.own_str(payload),
+    })
+    set_handled_reply(mut ctx, "[customcmd] Registered /$alias ($kind).")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_remove(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let .Some((raw_alias, _)) = take_token_and_rest(rest) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd remove <alias>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let alias = normalize_alias(raw_alias)
+    if remove_alias(mut ctx, alias) {
+        set_handled_reply(mut ctx, "[customcmd] Removed /$alias.")
+    } else {
+        set_handled_reply(mut ctx, "[customcmd] Alias /$alias not found.")
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_info(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let .Some((raw_alias, _)) = take_token_and_rest(rest) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd info <alias>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let alias = normalize_alias(raw_alias)
+    match get_alias(ctx, alias) {
+        .Some(rec) => set_handled_reply(mut ctx, format_alias_info(rec)),
+        .None => set_handled_reply(mut ctx, "[customcmd] Alias /$alias not found."),
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_setslot(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let .Some((slot_str, after_slot)) = take_token_and_rest(rest) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd setslot <slot> <item> <display_name> <action...>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some((raw_item, after_item)) = take_token_and_rest(after_slot) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd setslot <slot> <item> <display_name> <action...>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some((display_name, action_raw)) = take_token_and_rest(after_item) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd setslot <slot> <item> <display_name> <action...>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some(slot) = parse_u8_safe(slot_str) else {
+        set_handled_reply(mut ctx, "[customcmd] Invalid slot '$slot_str' (expected 0-53).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if slot >= MAX_MENU_SLOTS {
+        set_handled_reply(mut ctx, "[customcmd] Slot out of range (expected 0-53).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let item = normalize_item_id(raw_item)
+    if item.is_empty() {
+        set_handled_reply(mut ctx, "[customcmd] Item ID cannot be empty.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let action = action_raw.trim()
+    if action.is_empty() {
+        set_handled_reply(mut ctx, "[customcmd] Slot action cannot be empty.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    save_slot(mut ctx, MenuSlot {
+        slot,
+        item: xb_api.own_str(item),
+        count: 1u8,
+        display_name: xb_api.own_str(display_name),
+        lore: xb_api.own_str(""),
+        action: xb_api.own_str(action),
+    })
+    set_handled_reply(mut ctx, "[customcmd] Updated menu slot ${slot.to_u64()} ($item).")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_cooldown(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let .Some((raw_alias, after_alias)) = take_token_and_rest(rest) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd cooldown <alias> <ticks>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some((ticks_str, _)) = take_token_and_rest(after_alias) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd cooldown <alias> <ticks>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some(ticks) = parse_u64_safe(ticks_str) else {
+        set_handled_reply(mut ctx, "[customcmd] Invalid cooldown ticks '$ticks_str'.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let alias = normalize_alias(raw_alias)
+    let .Some(rec) = get_alias(ctx, alias) else {
+        set_handled_reply(mut ctx, "[customcmd] Alias /$alias not found.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    save_alias(mut ctx, CustomCommand {
+        alias: rec.alias,
+        kind: rec.kind,
+        perm: rec.perm,
+        cooldown: ticks,
+        payload: rec.payload,
+    })
+    set_handled_reply(mut ctx, "[customcmd] Set cooldown for /$alias to $ticks ticks.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_perm(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let .Some((raw_alias, after_alias)) = take_token_and_rest(rest) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd perm <alias> <op|all>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some((raw_perm, _)) = take_token_and_rest(after_alias) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd perm <alias> <op|all>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let perm = to_ascii_lower(raw_perm)
+    if !is_valid_perm(perm) {
+        set_handled_reply(mut ctx, "[customcmd] Invalid permission '$perm' (expected op or all).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let alias = normalize_alias(raw_alias)
+    let .Some(rec) = get_alias(ctx, alias) else {
+        set_handled_reply(mut ctx, "[customcmd] Alias /$alias not found.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    save_alias(mut ctx, CustomCommand {
+        alias: rec.alias,
+        kind: rec.kind,
+        perm: xb_api.own_str(perm),
+        cooldown: rec.cooldown,
+        payload: rec.payload,
+    })
+    set_handled_reply(mut ctx, "[customcmd] Set perm for /$alias to $perm.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_admin_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if ctx.actor_op_level < OP_LEVEL_ADMIN {
+        set_handled_reply(mut ctx, "[customcmd] Permission denied (requires op level 2+).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some((raw_sub, rest)) = take_token_and_rest(args) else {
+        set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd <add|remove|list|info|setslot|cooldown|perm|reload>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let sub = to_ascii_lower(raw_sub)
+    if sub == "add" {
+        return handle_admin_add(mut ctx, rest)
+    }
+    if sub == "remove" {
+        return handle_admin_remove(mut ctx, rest)
+    }
+    if sub == "list" {
+        set_handled_reply(mut ctx, format_summary_list(ctx))
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub == "info" {
+        return handle_admin_info(mut ctx, rest)
+    }
+    if sub == "setslot" {
+        return handle_admin_setslot(mut ctx, rest)
+    }
+    if sub == "cooldown" {
+        return handle_admin_cooldown(mut ctx, rest)
+    }
+    if sub == "perm" {
+        return handle_admin_perm(mut ctx, rest)
+    }
+    if sub == "reload" {
+        let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        let (aliases, slots) = load_from_persisted(mut ctx)
+        set_handled_reply(
+            mut ctx,
+            "[customcmd] Reloaded v$PLUGIN_VERSION (aliases=$aliases, slots=$slots, reloads=$reloads).",
+        )
+        return xb_api.HOT_RET_CANCEL
+    }
+    set_handled_reply(mut ctx, "[customcmd] Usage: /customcmd <add|remove|list|info|setslot|cooldown|perm|reload>")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_dynamic_alias(
+    mut ctx: xb_api.HotPluginContext,
+    args: str,
+    rec: CustomCommand,
+) -> i32 {
+    if rec.perm == PERM_OP && ctx.actor_op_level < OP_LEVEL_ADMIN {
+        set_handled_reply(mut ctx, "[customcmd] Permission denied (requires op level 2+).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if rec.cooldown > 0u64 {
+        let rem = cooldown_remaining(ctx, rec.alias, ctx.actor_id, ctx.tick)
+        if rem > 0u64 {
+            set_handled_reply(mut ctx, "[customcmd] Command /${rec.alias} is on cooldown ($rem ticks left).")
+            return xb_api.HOT_RET_CANCEL
+        }
+    }
+    if rec.kind == KIND_TEXT {
+        let expanded = expand_placeholders(rec.payload, ctx.actor_name, args, ctx.world_name, ctx.players_online)
+        record_cooldown(mut ctx, rec.alias, ctx.actor_id, ctx.tick, rec.cooldown)
+        ctx.emit_message(ctx.actor_id, expanded)
+        set_handled_reply(mut ctx, expanded)
+        return xb_api.HOT_RET_CANCEL
+    }
+    if rec.kind == KIND_CONSOLE {
+        let expanded = expand_placeholders(rec.payload, ctx.actor_name, args, ctx.world_name, ctx.players_online)
+        if expanded.is_empty() || has_control_newline(expanded) || is_blocked_console_command(expanded) {
+            set_handled_reply(mut ctx, "[customcmd] Blocked unsafe console command for /${rec.alias}.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        record_cooldown(mut ctx, rec.alias, ctx.actor_id, ctx.tick, rec.cooldown)
+        ctx.emit_run_console_command(expanded)
+        set_handled_reply(mut ctx, "[customcmd] Executed /${rec.alias}.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if rec.kind == KIND_MENU {
+        if ctx.actor_id == 0u64 && ctx.actor_name.is_empty() {
+            set_handled_reply(mut ctx, "[customcmd] Only players can open the menu.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        record_cooldown(mut ctx, rec.alias, ctx.actor_id, ctx.tick, rec.cooldown)
+        open_menu_for_actor(mut ctx)
+        set_handled_reply(mut ctx, "[customcmd] Opened menu.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if cmd == "menu" {
+        return handle_menu_command(mut ctx)
+    }
+    if cmd == "customcmd" || cmd == "ccmd" {
+        return handle_admin_command(mut ctx, args)
+    }
+    // Never claim /cc (owned by xb_chatcolor).
+    if cmd == "cc" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if get_alias(ctx, cmd) is .Some(rec) {
+        return handle_dynamic_alias(mut ctx, args, rec)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_container_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let has_open = is_menu_open(ctx, ctx.actor_id)
+    let matches_id = ctx.menu_id == MENU_ID
+    if !has_open && !matches_id {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !ctx.menu_id.is_empty() && !matches_id {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.cancel_event = true
+    if ctx.int_arg < 0i64 || ctx.int_arg >= MAX_MENU_SLOTS.to_i64() {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let clicked_slot = ctx.int_arg.to_u8()
+    let .Some(slot_rec) = get_slot(ctx, clicked_slot) else {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let trimmed = slot_rec.action.trim()
+    let lower = to_ascii_lower(trimmed)
+    let stay_open = lower.starts_with("[stayopen]")
+    let body = if stay_open {
+        xb_api.own_str(trimmed[10u64..trimmed.len()].trim())
+    } else {
+        trimmed
+    }
+    let body_lower = to_ascii_lower(body)
+    if body_lower == "[close]" {
+        close_menu_for_actor(mut ctx, ctx.actor_id)
+        ctx.reply_text = xb_api.own_str("[customcmd] Menu closed.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if body_lower.starts_with("[message]") {
+        let msg_tpl = body[9u64..body.len()].trim()
+        let expanded = expand_placeholders(msg_tpl, ctx.actor_name, "", ctx.world_name, ctx.players_online)
+        ctx.emit_message(ctx.actor_id, expanded)
+        ctx.reply_text = xb_api.own_str(expanded)
+        if !stay_open {
+            close_menu_for_actor(mut ctx, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+    if body_lower.starts_with("[console]") {
+        let cmd_tpl = body[9u64..body.len()].trim()
+        let expanded = expand_placeholders(cmd_tpl, ctx.actor_name, "", ctx.world_name, ctx.players_online)
+        if expanded.is_empty() || has_control_newline(expanded) || is_blocked_console_command(expanded) {
+            ctx.reply_text = xb_api.own_str("[customcmd] Blocked unsafe console command in menu slot.")
+        } else {
+            ctx.emit_run_console_command(expanded)
+            ctx.reply_text = xb_api.own_str("[customcmd] Executed menu action.")
+        }
+        if !stay_open {
+            close_menu_for_actor(mut ctx, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+    if !stay_open {
+        close_menu_for_actor(mut ctx, ctx.actor_id)
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_container_close(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.menu_id.is_empty() || ctx.menu_id == MENU_ID {
+        let _ = clear_menu_open(mut ctx, ctx.actor_id)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and unit tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        let _ = load_from_persisted(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_state_on_reload(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+        return handle_container_click(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+        return handle_container_close(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        let _ = clear_menu_open(mut ctx, ctx.actor_id)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

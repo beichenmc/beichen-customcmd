@@ -1,0 +1,858 @@
+/// Custom command registry, icon menu model, placeholder expansion, cooldowns,
+/// safety filters, and persistence helpers for `xb_customcmd`.
+///
+/// All persistent runtime state lives inside `HotPluginContext` (`kv`, `lists`,
+/// `flags`, `counters`, and `persisted_data`) so registered aliases, menu slots,
+/// cooldowns, and open menus survive live `/xreload` swaps verbatim.
+/// Every string stored into `ctx` is wrapped with `xb_api.own_str(...)` so
+/// unloading an old `.so` via `dlclose` never leaves dangling `.rodata` pointers.
+namespace xb_customcmd
+
+pub const PLUGIN_VERSION: str = "1.0.0-alpha.1"
+pub const OP_LEVEL_ADMIN: u8 = 2u8
+
+pub const MENU_ID: str = "customcmd:menu"
+pub const DEFAULT_MENU_TITLE: str = "Server Menu"
+pub const DEFAULT_MENU_ROWS: u8 = 3u8
+pub const MIN_MENU_ROWS: u8 = 1u8
+pub const MAX_MENU_ROWS: u8 = 6u8
+pub const MAX_MENU_SLOTS: u8 = 54u8
+pub const MAX_ALIAS_LEN: u64 = 32u64
+
+pub const KIND_TEXT: str = "text"
+pub const KIND_CONSOLE: str = "console"
+pub const KIND_MENU: str = "menu"
+pub const PERM_ALL: str = "all"
+pub const PERM_OP: str = "op"
+
+// Live state keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "ccmd:version"
+pub const KEY_MENU_TITLE: str = "ccmd:menu_title"
+pub const KEY_MENU_ROWS: str = "ccmd:menu_rows"
+pub const KEY_ALIAS_INDEX: str = "ccmd:aliases"
+pub const KEY_SLOT_INDEX: str = "ccmd:slots"
+pub const KEY_RELOADS: str = "ccmd:reloads"
+
+pub const PREFIX_CMD: str = "ccmd:cmd:"
+pub const PREFIX_SLOT: str = "ccmd:slot:"
+pub const PREFIX_COOLDOWN: str = "ccmd:cd:"
+pub const PREFIX_OPEN_FLAG: str = "ccmd:open:"
+pub const PREFIX_OPEN_ID: str = "ccmd:open_id:"
+
+// Host-persisted KV keys in `ctx.persisted_data`.
+pub const PERSIST_CMD_PREFIX: str = "cmd:"
+pub const PERSIST_SLOT_PREFIX: str = "slot:"
+pub const PERSIST_MENU_TITLE: str = "menu:title"
+pub const PERSIST_MENU_ROWS: str = "menu:rows"
+
+/// Registered custom command alias definition.
+@derive(Eq, Show)
+pub struct CustomCommand {
+    pub alias: str,
+    pub kind: str,
+    pub perm: str,
+    pub cooldown: u64,
+    pub payload: str,
+}
+
+/// Configured chest icon menu slot definition.
+@derive(Eq, Show)
+pub struct MenuSlot {
+    pub slot: u8,
+    pub item: str,
+    pub count: u8,
+    pub display_name: str,
+    pub lore: str,
+    pub action: str,
+}
+
+priv fn is_ascii_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+/// ASCII-lowercases `s` (strictly length-preserving; leaves non-ASCII bytes unchanged).
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Parses an unsigned 64-bit decimal string without throwing.
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses an unsigned 8-bit decimal string (`0..=255`) without truncating or throwing.
+pub fn parse_u8_safe(s: str) -> Option<u8> {
+    let .Some(v) = parse_u64_safe(s) else { return .None }
+    if v > 255u64 {
+        return .None
+    }
+    .Some(v.to_u8())
+}
+
+/// Returns `true` when `s` contains CR, LF, or NUL bytes.
+pub fn has_control_newline(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == 10u8 || ch == 13u8 || ch == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalizes a command alias (trims whitespace, strips optional leading `/`, lowercases ASCII).
+pub fn normalize_alias(raw: str) -> str {
+    let trimmed = raw.trim()
+    let stripped = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    to_ascii_lower(stripped)
+}
+
+/// Returns `true` when `alias` is non-empty, <= 32 bytes, and matches `[a-z0-9_-]+`.
+pub fn is_valid_alias(alias: str) -> bool {
+    let n = alias.len()
+    if n == 0u64 || n > MAX_ALIAS_LEN {
+        return false
+    }
+    for i in 0u64..n {
+        let ch = alias.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` for supported custom command execution kinds.
+pub fn is_valid_kind(kind: str) -> bool {
+    kind == KIND_TEXT || kind == KIND_CONSOLE || kind == KIND_MENU
+}
+
+/// Returns `true` for supported custom command permission levels.
+pub fn is_valid_perm(perm: str) -> bool {
+    perm == PERM_ALL || perm == PERM_OP
+}
+
+/// Returns `true` if `alias` is a protected server or plugin command that cannot be overridden.
+pub fn is_protected_alias(alias: str) -> bool {
+    let a = normalize_alias(alias)
+    a == "stop"
+        || a == "op"
+        || a == "deop"
+        || a == "xload"
+        || a == "xreload"
+        || a == "xunload"
+        || a == "customcmd"
+        || a == "ccmd"
+        || a == "menu"
+        || a == "cc"
+        || a == "reload"
+        || a == "ban"
+        || a == "ban-ip"
+        || a == "pardon"
+        || a == "pardon-ip"
+        || a == "whitelist"
+        || a == "save-all"
+        || a == "save-off"
+        || a == "save-on"
+}
+
+/// Returns `true` when a console command string targets a blocked privileged command.
+pub fn is_blocked_console_command(cmd: str) -> bool {
+    let trimmed = cmd.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return true
+    }
+    let head = to_ascii_lower(first_token(body))
+    let base = if head.starts_with("minecraft:") {
+        xb_api.own_str(head[10u64..head.len()])
+    } else {
+        head
+    }
+    base == "stop"
+        || base == "op"
+        || base == "deop"
+        || base == "xload"
+        || base == "xreload"
+        || base == "xunload"
+        || base == "ban-ip"
+        || base == "pardon-ip"
+        || base == "save-off"
+        || base == "customcmd"
+        || base == "ccmd"
+}
+
+/// Normalizes an item identifier (adds `"minecraft:"` prefix when no namespace is present).
+pub fn normalize_item_id(raw: str) -> str {
+    let lowered = to_ascii_lower(raw.trim())
+    if lowered.is_empty() {
+        return ""
+    }
+    if lowered.contains(":") {
+        lowered
+    } else {
+        "minecraft:$lowered"
+    }
+}
+
+/// Splits a raw command string into `(lowercased_cmd, trimmed_args)`.
+pub fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n && !is_ascii_ws(body.byte(i)) {
+        i += 1u64
+    }
+    let cmd_view: view str = body[0u64..i]
+    let rest_view: view str = body[i..n]
+    (to_ascii_lower(cmd_view), xb_api.own_str(rest_view.trim()))
+}
+
+/// Returns the first whitespace-delimited token of `raw` (or `""` if blank).
+pub fn first_token(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() {
+        return ""
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && !is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    xb_api.own_str(s[0u64..i])
+}
+
+/// Reads one word or `"..."` quoted token and returns `(token, trimmed_remainder)`.
+/// Returns `.None` on empty input or an unterminated quote.
+pub fn take_token_and_rest(raw: str) -> Option<(str, str)> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    if s.byte(0u64) == 34u8 {
+        let out = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 1u64
+        while i < n {
+            let b = s.byte(i)
+            if b == 92u8 && i + 1u64 < n {
+                out.push_byte(s.byte(i + 1u64))
+                i += 2u64
+            } else if b == 34u8 {
+                let rest_view: view str = s[(i + 1u64)..n]
+                return .Some((out.into_str_lossy(), xb_api.own_str(rest_view.trim())))
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < n && !is_ascii_ws(s.byte(i)) {
+        i += 1u64
+    }
+    let head_view: view str = s[0u64..i]
+    let rest_view: view str = s[i..n]
+    .Some((xb_api.own_str(head_view), xb_api.own_str(rest_view.trim())))
+}
+
+/// Expands `{player}`, `{arg1}`, `{args}`, `{world}`, and `{online}` placeholders.
+pub fn expand_placeholders(
+    template: str,
+    player: str,
+    args_str: str,
+    world: str,
+    online: u64,
+) -> str {
+    let trimmed_args = args_str.trim()
+    let arg1 = first_token(trimmed_args)
+    let online_str = "$online"
+    let s1 = template.replace("{player}", player)
+    let s2 = s1.replace("{arg1}", arg1)
+    let s3 = s2.replace("{args}", trimmed_args)
+    let s4 = s3.replace("{world}", world)
+    s4.replace("{online}", online_str)
+}
+
+priv fn escape_pipe(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 92u8 || b == 124u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.into_str_lossy()
+}
+
+priv fn unescape_pipe(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            out.push_byte(s.byte(i + 1u64))
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn find_unescaped_pipe(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = start
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 {
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                return .None
+            }
+        } else if b == 124u8 {
+            return .Some(i)
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Encodes a custom command record as `<kind>|<perm>|<cooldown>|<payload>`.
+pub fn encode_cmd_record(rec: CustomCommand) -> str {
+    "${rec.kind}|${rec.perm}|${rec.cooldown}|${rec.payload}"
+}
+
+/// Decodes a persisted/live custom command record (keeps arbitrary `payload` verbatim).
+pub fn decode_cmd_record(alias: str, raw: str) -> Option<CustomCommand> {
+    let .Some(p1) = find_unescaped_pipe(raw, 0u64) else { return .None }
+    let .Some(p2) = find_unescaped_pipe(raw, p1 + 1u64) else { return .None }
+    let .Some(p3) = find_unescaped_pipe(raw, p2 + 1u64) else { return .None }
+    let kind_view: view str = raw[0u64..p1]
+    let perm_view: view str = raw[(p1 + 1u64)..p2]
+    let cd_view: view str = raw[(p2 + 1u64)..p3]
+    let payload_view: view str = raw[(p3 + 1u64)..raw.len()]
+    let kind = to_ascii_lower(kind_view)
+    let perm = to_ascii_lower(perm_view)
+    if !is_valid_kind(kind) || !is_valid_perm(perm) {
+        return .None
+    }
+    let .Some(cooldown) = parse_u64_safe(cd_view) else { return .None }
+    .Some(CustomCommand {
+        alias: xb_api.own_str(alias),
+        kind: xb_api.own_str(kind),
+        perm: xb_api.own_str(perm),
+        cooldown,
+        payload: xb_api.own_str(payload_view),
+    })
+}
+
+/// Encodes a menu slot record as `<esc(item)>|<count>|<esc(display_name)>|<esc(lore)>|<action>`.
+pub fn encode_slot_record(rec: MenuSlot) -> str {
+    let item_e = escape_pipe(rec.item)
+    let name_e = escape_pipe(rec.display_name)
+    let lore_e = escape_pipe(rec.lore)
+    "$item_e|${rec.count.to_u64()}|$name_e|$lore_e|${rec.action}"
+}
+
+/// Decodes a persisted/live menu slot record (keeps arbitrary `action` verbatim).
+pub fn decode_slot_record(slot: u8, raw: str) -> Option<MenuSlot> {
+    if slot >= MAX_MENU_SLOTS {
+        return .None
+    }
+    let .Some(p1) = find_unescaped_pipe(raw, 0u64) else { return .None }
+    let .Some(p2) = find_unescaped_pipe(raw, p1 + 1u64) else { return .None }
+    let .Some(p3) = find_unescaped_pipe(raw, p2 + 1u64) else { return .None }
+    let .Some(p4) = find_unescaped_pipe(raw, p3 + 1u64) else { return .None }
+    let item_view: view str = raw[0u64..p1]
+    let count_view: view str = raw[(p1 + 1u64)..p2]
+    let name_view: view str = raw[(p2 + 1u64)..p3]
+    let lore_view: view str = raw[(p3 + 1u64)..p4]
+    let action_view: view str = raw[(p4 + 1u64)..raw.len()]
+    let .Some(raw_count) = parse_u8_safe(count_view) else { return .None }
+    let count = if raw_count == 0u8 {
+        1u8
+    } else if raw_count > 64u8 {
+        64u8
+    } else {
+        raw_count
+    }
+    let item = normalize_item_id(unescape_pipe(item_view))
+    if item.is_empty() {
+        return .None
+    }
+    .Some(MenuSlot {
+        slot,
+        item: xb_api.own_str(item),
+        count,
+        display_name: xb_api.own_str(unescape_pipe(name_view)),
+        lore: xb_api.own_str(unescape_pipe(lore_view)),
+        action: xb_api.own_str(action_view),
+    })
+}
+
+priv fn key_cmd(alias: str) -> str {
+    "$PREFIX_CMD$alias"
+}
+
+priv fn key_slot(slot: u8) -> str {
+    "$PREFIX_SLOT${slot.to_u64()}"
+}
+
+priv fn key_cooldown(alias: str, actor_id: u64) -> str {
+    "$PREFIX_COOLDOWN$alias:$actor_id"
+}
+
+priv fn key_open_flag(actor_id: u64) -> str {
+    "$PREFIX_OPEN_FLAG$actor_id"
+}
+
+priv fn key_open_id(actor_id: u64) -> str {
+    "$PREFIX_OPEN_ID$actor_id"
+}
+
+priv fn clamp_rows(rows: u8) -> u8 {
+    if rows < MIN_MENU_ROWS {
+        MIN_MENU_ROWS
+    } else if rows > MAX_MENU_ROWS {
+        MAX_MENU_ROWS
+    } else {
+        rows
+    }
+}
+
+priv fn index_add(mut ctx: xb_api.HotPluginContext, list_key: str, entry: str) {
+    let list: Vec<str> = match ctx.lists.remove(list_key) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(8u64),
+    }
+    if !list.contains(entry) {
+        list.push(xb_api.own_str(entry))
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move list)
+}
+
+priv fn index_remove(mut ctx: xb_api.HotPluginContext, list_key: str, entry: str) {
+    let .Some(list) = ctx.lists.remove(list_key) else { return }
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if list[i] != entry {
+            kept.push(xb_api.own_str(list[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(list_key), move kept)
+    }
+}
+
+/// Returns the configured chest menu title (defaults to `"Server Menu"`).
+pub fn menu_title(ctx: xb_api.HotPluginContext) -> str {
+    let raw = ctx.kv.lookup(KEY_MENU_TITLE) ?? ""
+    if raw.is_empty() {
+        xb_api.own_str(DEFAULT_MENU_TITLE)
+    } else {
+        raw
+    }
+}
+
+/// Returns the configured base menu row count (`1..=6`, defaults to `3`).
+pub fn menu_rows(ctx: xb_api.HotPluginContext) -> u8 {
+    let raw = ctx.kv.lookup(KEY_MENU_ROWS) ?? ""
+    match parse_u8_safe(raw) {
+        .Some(r) => clamp_rows(r),
+        .None => DEFAULT_MENU_ROWS,
+    }
+}
+
+/// Returns the effective menu row count expanded to fit the highest configured slot.
+pub fn effective_menu_rows(ctx: xb_api.HotPluginContext) -> u8 {
+    let rows = menu_rows(ctx)
+    let needed = rows
+    for s in 0u64..MAX_MENU_SLOTS.to_u64() {
+        let su = s.to_u8()
+        if ctx.kv.contains(key_slot(su)) {
+            let slot_rows = (su / 9u8) + 1u8
+            if slot_rows > needed {
+                needed = slot_rows
+            }
+        }
+    }
+    clamp_rows(needed)
+}
+
+/// Returns the number of registered custom command aliases.
+pub fn alias_count(ctx: xb_api.HotPluginContext) -> u64 {
+    match ctx.lists.get_view(KEY_ALIAS_INDEX) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}
+
+/// Returns the number of configured menu icon slots.
+pub fn slot_count(ctx: xb_api.HotPluginContext) -> u64 {
+    match ctx.lists.get_view(KEY_SLOT_INDEX) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}
+
+/// Looks up a registered custom command alias in live state.
+pub fn get_alias(ctx: xb_api.HotPluginContext, alias: str) -> Option<CustomCommand> {
+    let a = normalize_alias(alias)
+    let raw = ctx.kv.lookup(key_cmd(a)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_cmd_record(a, raw)
+}
+
+priv fn store_alias_live(mut ctx: xb_api.HotPluginContext, rec: CustomCommand) -> str {
+    let encoded = encode_cmd_record(rec)
+    ctx.kv.insert(xb_api.own_str(key_cmd(rec.alias)), xb_api.own_str(encoded))
+    index_add(mut ctx, KEY_ALIAS_INDEX, rec.alias)
+    encoded
+}
+
+/// Stores a custom command alias in live state and persists it via `SavePluginData`.
+pub fn save_alias(mut ctx: xb_api.HotPluginContext, rec: CustomCommand) {
+    let alias_key = "$PERSIST_CMD_PREFIX${rec.alias}"
+    let encoded = store_alias_live(mut ctx, rec)
+    ctx.emit_save_plugin_data(alias_key, encoded)
+}
+
+/// Deletes a custom command alias from live state and emits `DeletePluginData`.
+pub fn remove_alias(mut ctx: xb_api.HotPluginContext, alias: str) -> bool {
+    let a = normalize_alias(alias)
+    let lk = key_cmd(a)
+    if !ctx.kv.contains(lk) {
+        return false
+    }
+    let _ = ctx.kv.remove(lk)
+    index_remove(mut ctx, KEY_ALIAS_INDEX, a)
+    ctx.emit_delete_plugin_data("$PERSIST_CMD_PREFIX$a")
+    true
+}
+
+/// Looks up a configured menu slot in live state.
+pub fn get_slot(ctx: xb_api.HotPluginContext, slot: u8) -> Option<MenuSlot> {
+    if slot >= MAX_MENU_SLOTS {
+        return .None
+    }
+    let raw = ctx.kv.lookup(key_slot(slot)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_slot_record(slot, raw)
+}
+
+priv fn store_slot_live(mut ctx: xb_api.HotPluginContext, rec: MenuSlot) -> str {
+    let encoded = encode_slot_record(rec)
+    ctx.kv.insert(xb_api.own_str(key_slot(rec.slot)), xb_api.own_str(encoded))
+    index_add(mut ctx, KEY_SLOT_INDEX, "${rec.slot.to_u64()}")
+    encoded
+}
+
+/// Stores a menu slot in live state and persists it via `SavePluginData`.
+pub fn save_slot(mut ctx: xb_api.HotPluginContext, rec: MenuSlot) {
+    let persist_key = "$PERSIST_SLOT_PREFIX${rec.slot.to_u64()}"
+    let encoded = store_slot_live(mut ctx, rec)
+    ctx.emit_save_plugin_data(persist_key, encoded)
+}
+
+/// Populates the default built-in icons (slots 11, 13, 15) in live state only.
+pub fn seed_default_slots(mut ctx: xb_api.HotPluginContext) {
+    let _ = store_slot_live(mut ctx, MenuSlot {
+        slot: 11u8,
+        item: xb_api.own_str("minecraft:book"),
+        count: 1u8,
+        display_name: xb_api.own_str("Rules"),
+        lore: xb_api.own_str("View server rules"),
+        action: xb_api.own_str("[message] Server rules"),
+    })
+    let _ = store_slot_live(mut ctx, MenuSlot {
+        slot: 13u8,
+        item: xb_api.own_str("minecraft:compass"),
+        count: 1u8,
+        display_name: xb_api.own_str("Announce"),
+        lore: xb_api.own_str("Broadcast a greeting"),
+        action: xb_api.own_str("[console] say {player} clicked menu"),
+    })
+    let _ = store_slot_live(mut ctx, MenuSlot {
+        slot: 15u8,
+        item: xb_api.own_str("minecraft:barrier"),
+        count: 1u8,
+        display_name: xb_api.own_str("Close"),
+        lore: xb_api.own_str("Close this menu"),
+        action: xb_api.own_str("[close]"),
+    })
+}
+
+/// Rebuilds live aliases, menu slots, and menu metadata strictly from `ctx.persisted_data`.
+/// Seeds default menu slots in live state when no `slot:*` entries exist in persisted data.
+/// Returns `(aliases_loaded, active_slots)`.
+pub fn load_from_persisted(mut ctx: xb_api.HotPluginContext) -> (u64, u64) {
+    // Snapshot live keys to remove before mutating `ctx.kv`.
+    let live_keys = ctx.kv.keys_view()
+    let to_drop: Vec<str> = Vec.with_capacity(live_keys.len())
+    for i in 0u64..live_keys.len() {
+        if live_keys[i].starts_with(PREFIX_CMD) || live_keys[i].starts_with(PREFIX_SLOT) {
+            to_drop.push(xb_api.own_str(live_keys[i]))
+        }
+    }
+    for i in 0u64..to_drop.len() {
+        let _ = ctx.kv.remove(to_drop[i])
+    }
+    let _ = ctx.lists.remove(KEY_ALIAS_INDEX)
+    let _ = ctx.lists.remove(KEY_SLOT_INDEX)
+
+    let title = match ctx.persisted_data.lookup(PERSIST_MENU_TITLE) {
+        .Some(t) if !t.trim().is_empty() => xb_api.own_str(t.trim()),
+        _ => xb_api.own_str(DEFAULT_MENU_TITLE),
+    }
+    ctx.kv.insert(xb_api.own_str(KEY_MENU_TITLE), move title)
+
+    let rows = match ctx.persisted_data.lookup(PERSIST_MENU_ROWS) {
+        .Some(r) => match parse_u8_safe(r.trim()) {
+            .Some(v) => clamp_rows(v),
+            .None => DEFAULT_MENU_ROWS,
+        },
+        .None => DEFAULT_MENU_ROWS,
+    }
+    ctx.kv.insert(xb_api.own_str(KEY_MENU_ROWS), xb_api.own_str("${rows.to_u64()}"))
+
+    // Snapshot persisted keys before mutating `ctx.kv` / `ctx.lists`.
+    let raw_pkeys = ctx.persisted_data.keys_view()
+    let pkeys: Vec<str> = Vec.with_capacity(raw_pkeys.len())
+    for i in 0u64..raw_pkeys.len() {
+        pkeys.push(xb_api.own_str(raw_pkeys[i]))
+    }
+
+    let aliases_loaded: u64 = 0u64
+    let slots_loaded: u64 = 0u64
+    for i in 0u64..pkeys.len() {
+        let pk = pkeys[i]
+        if pk.starts_with(PERSIST_CMD_PREFIX) {
+            let alias_part: view str = pk[PERSIST_CMD_PREFIX.len()..pk.len()]
+            let alias = normalize_alias(alias_part)
+            if is_valid_alias(alias) && !is_protected_alias(alias) {
+                if ctx.persisted_data.lookup(pk) is .Some(val) {
+                    if decode_cmd_record(alias, val) is .Some(rec) {
+                        let _ = store_alias_live(mut ctx, rec)
+                        aliases_loaded += 1u64
+                    }
+                }
+            }
+        } else if pk.starts_with(PERSIST_SLOT_PREFIX) {
+            let slot_part: view str = pk[PERSIST_SLOT_PREFIX.len()..pk.len()]
+            if parse_u8_safe(slot_part) is .Some(slot) {
+                if ctx.persisted_data.lookup(pk) is .Some(val) {
+                    if decode_slot_record(slot, val) is .Some(rec) {
+                        let _ = store_slot_live(mut ctx, rec)
+                        slots_loaded += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if slots_loaded == 0u64 {
+        seed_default_slots(mut ctx)
+    }
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    (aliases_loaded, slot_count(ctx))
+}
+
+/// Preserves all live state across `HOT_EVENT_RELOAD`, ensuring version and defaults exist.
+pub fn ensure_state_on_reload(mut ctx: xb_api.HotPluginContext) {
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    if slot_count(ctx) == 0u64 {
+        seed_default_slots(mut ctx)
+    }
+}
+
+/// Returns `true` when `actor_id` currently has this plugin's chest menu open.
+pub fn is_menu_open(ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    ctx.flags.lookup(key_open_flag(actor_id)) ?? false
+}
+
+/// Marks `actor_id` as having `MENU_ID` open.
+pub fn set_menu_open(mut ctx: xb_api.HotPluginContext, actor_id: u64) {
+    ctx.flags.insert(xb_api.own_str(key_open_flag(actor_id)), true)
+    ctx.kv.insert(xb_api.own_str(key_open_id(actor_id)), xb_api.own_str(MENU_ID))
+}
+
+/// Clears open-menu tracking for `actor_id`. Returns `true` if a menu was marked open.
+pub fn clear_menu_open(mut ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    let was_open = is_menu_open(ctx, actor_id)
+    let _ = ctx.flags.remove(key_open_flag(actor_id))
+    let _ = ctx.kv.remove(key_open_id(actor_id))
+    was_open
+}
+
+/// Clears open-menu tracking for `actor_id` and emits `CloseMenu`.
+pub fn close_menu_for_actor(mut ctx: xb_api.HotPluginContext, actor_id: u64) {
+    let _ = clear_menu_open(mut ctx, actor_id)
+    ctx.emit_close_menu(actor_id)
+}
+
+/// Opens the configured chest icon menu for `ctx.actor_id` and emits all configured slots.
+pub fn open_menu_for_actor(mut ctx: xb_api.HotPluginContext) {
+    let title = menu_title(ctx)
+    let rows = effective_menu_rows(ctx)
+    ctx.emit_open_chest_menu(ctx.actor_id, MENU_ID, title, rows)
+    for s in 0u64..MAX_MENU_SLOTS.to_u64() {
+        let su = s.to_u8()
+        if get_slot(ctx, su) is .Some(item) {
+            ctx.emit_set_menu_slot(
+                ctx.actor_id,
+                MENU_ID,
+                item.slot,
+                item.item,
+                item.count,
+                item.display_name,
+                item.lore,
+            )
+        }
+    }
+    set_menu_open(mut ctx, ctx.actor_id)
+}
+
+/// Returns remaining cooldown ticks for `(alias, actor_id)` at `now_tick` (`0` when ready).
+pub fn cooldown_remaining(
+    ctx: xb_api.HotPluginContext,
+    alias: str,
+    actor_id: u64,
+    now_tick: u64,
+) -> u64 {
+    let raw = ctx.kv.lookup(key_cooldown(alias, actor_id)) ?? ""
+    if raw.is_empty() {
+        return 0u64
+    }
+    match parse_u64_safe(raw) {
+        .Some(ready_tick) => {
+            if ready_tick > now_tick {
+                ready_tick - now_tick
+            } else {
+                0u64
+            }
+        },
+        .None => 0u64,
+    }
+}
+
+/// Records the next ready tick for `(alias, actor_id)` using overflow-safe addition.
+pub fn record_cooldown(
+    mut ctx: xb_api.HotPluginContext,
+    alias: str,
+    actor_id: u64,
+    now_tick: u64,
+    cooldown_ticks: u64,
+) {
+    if cooldown_ticks == 0u64 {
+        let _ = ctx.kv.remove(key_cooldown(alias, actor_id))
+        return
+    }
+    let next_ready = if std.u64.MAX - now_tick < cooldown_ticks {
+        std.u64.MAX
+    } else {
+        now_tick + cooldown_ticks
+    }
+    ctx.kv.insert(xb_api.own_str(key_cooldown(alias, actor_id)), xb_api.own_str("$next_ready"))
+}
+
+/// Formats a summary of all registered custom commands and configured menu slots.
+pub fn format_summary_list(ctx: xb_api.HotPluginContext) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("[customcmd] Commands (")
+    let ac = alias_count(ctx)
+    out.push_str("$ac")
+    out.push_str("):")
+    if ctx.lists.get_view(KEY_ALIAS_INDEX) is .Some(aliases) {
+        if aliases.is_empty() {
+            out.push_str(" none")
+        } else {
+            for i in 0u64..aliases.len() {
+                if get_alias(ctx, aliases[i]) is .Some(rec) {
+                    out.push_str(" /")
+                    out.push_str(rec.alias)
+                    out.push_str("[")
+                    out.push_str(rec.kind)
+                    out.push_str(",")
+                    out.push_str(rec.perm)
+                    out.push_str(",cd=")
+                    out.push_str("${rec.cooldown}")
+                    out.push_str("]")
+                }
+            }
+        }
+    } else {
+        out.push_str(" none")
+    }
+    out.push_str(" | Menu slots (")
+    let sc = slot_count(ctx)
+    out.push_str("$sc")
+    out.push_str("):")
+    let wrote_slot = false
+    for s in 0u64..MAX_MENU_SLOTS.to_u64() {
+        if get_slot(ctx, s.to_u8()) is .Some(rec) {
+            out.push_str(" #")
+            out.push_str("${rec.slot.to_u64()}")
+            out.push_str("=")
+            out.push_str(rec.item)
+            out.push_str("(")
+            out.push_str(rec.display_name)
+            out.push_str(")")
+            wrote_slot = true
+        }
+    }
+    if !wrote_slot {
+        out.push_str(" none")
+    }
+    out.into_str_lossy()
+}
+
+/// Formats detailed metadata for a single custom command alias.
+pub fn format_alias_info(rec: CustomCommand) -> str {
+    "[customcmd] /${rec.alias}: kind=${rec.kind} perm=${rec.perm} cooldown=${rec.cooldown} payload=${rec.payload}"
+}
